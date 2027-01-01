@@ -1,0 +1,284 @@
+<!doctype html>
+<html lang="id">
+<meta charset="utf-8">
+<title>Tes Fisik dari Video</title>
+<select id="mode">
+  <option value="pushup">Push-up</option>
+  <option value="situp">Sit-up</option>
+  <option value="lompat">Tinggi lompatan</option>
+  <option value="lari">Kecepatan lari</option>
+</select>
+<input type="file" id="file" accept="video/*">
+<label>Jarak lari (m) <input id="jarak" type="number" value="10"></label>
+<label>Faktor gerak lambat <input id="slow" type="number" value="1" min="1"></label>
+<button id="start" disabled>Analisis file</button>
+<p>
+  <button id="kamera" disabled>Buka kamera</button>
+  <button id="mulai" disabled>Mulai</button>
+  <button id="stop" disabled>Berhenti</button>
+  <label>Hitung mundur (detik) <input id="tunda" type="number" value="5" min="0"></label>
+  <a id="unduh" hidden>Unduh rekaman</a>
+</p>
+<p>Rekam dari samping, kamera diam. Khusus lari: klik garis awal lalu garis akhir pada video.</p>
+<video id="v" muted playsinline preload="auto" style="width:100%;max-width:720px"></video>
+<pre id="out">Memuat model...</pre>
+<script type="module">
+import { FilesetResolver, PoseLandmarker } from
+  "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision/vision_bundle.mjs";
+
+// ===== LOGIKA =====
+// sudut di titik b (derajat)
+function sudut(a, b, c) {
+  const d = Math.abs(Math.atan2(c.y-b.y, c.x-b.x) - Math.atan2(a.y-b.y, a.x-b.x)) * 180 / Math.PI;
+  return d > 180 ? 360 - d : d;
+}
+// ambil sisi tubuh yang paling jelas terlihat
+function sisi(p) {
+  const k = (p[11].visibility ?? 1) >= (p[12].visibility ?? 1) ? 0 : 1;
+  return { bahu: p[11+k], siku: p[13+k], tangan: p[15+k], pinggul: p[23+k], lutut: p[25+k], kaki: p[27+k] };
+}
+
+// Standar gerakan: ubah angka ini sesuai norma tes yang dipakai
+const ATURAN = { sikuBawah: 90, sikuAtas: 160, badanLurus: 160, situpNaik: 70, situpTurun: 115 };
+
+function pushUp() {
+  let coba = null; const hasil = [];
+  return {
+    frame(p) {
+      const s = sisi(p);
+      // abaikan jika badan tidak mendatar (orang sedang berdiri)
+      if (Math.abs(s.bahu.x - s.kaki.x) < Math.abs(s.bahu.y - s.kaki.y)) return;
+      const siku = sudut(s.bahu, s.siku, s.tangan);
+      const badan = sudut(s.bahu, s.pinggul, s.kaki);
+      if (!coba && siku < 140) coba = { siku: 180, badan: 180 };
+      if (!coba) return;
+      coba.siku = Math.min(coba.siku, siku);
+      coba.badan = Math.min(coba.badan, badan);
+      if (siku > ATURAN.sikuAtas) {
+        const salah = [];
+        if (coba.siku > ATURAN.sikuBawah) salah.push("kurang turun");
+        if (coba.badan < ATURAN.badanLurus) salah.push("badan tidak lurus");
+        hasil.push(salah); coba = null;
+      }
+    },
+    teks: () => daftar("Push-up", hasil)
+  };
+}
+
+function sitUp() {
+  let coba = null; const hasil = [];
+  return {
+    frame(p) {
+      const s = sisi(p);
+      const pinggul = sudut(s.bahu, s.pinggul, s.lutut);
+      const lutut = sudut(s.pinggul, s.lutut, s.kaki);
+      if (!coba && pinggul < 105) coba = { pinggul: 180, lutut: 0 };
+      if (!coba) return;
+      coba.pinggul = Math.min(coba.pinggul, pinggul);
+      coba.lutut = Math.max(coba.lutut, lutut);
+      if (pinggul > ATURAN.situpTurun) {
+        const salah = [];
+        if (coba.pinggul > ATURAN.situpNaik) salah.push("badan kurang naik");
+        if (coba.lutut > 120) salah.push("lutut terlalu lurus");
+        hasil.push(salah); coba = null;
+      }
+    },
+    teks: () => daftar("Sit-up", hasil)
+  };
+}
+
+function daftar(nama, hasil) {
+  const benar = hasil.filter(s => !s.length).length;
+  return `${nama}: ${benar} benar, ${hasil.length - benar} salah\n` +
+    hasil.map((s, i) => `#${i+1} ${s.length ? "SALAH: " + s.join(", ") : "BENAR"}`).join("\n");
+}
+
+// tinggi lompatan dari lama melayang: h = g t^2 / 8
+function lompat() {
+  const awal = []; let lantai = null, batas = 0, lepas = null; const hasil = [];
+  return {
+    frame(p, t) {
+      const bawah = Math.max(p[29].y, p[30].y, p[31].y, p[32].y);
+      if (lantai === null) {           // 10 frame pertama: atlet berdiri diam
+        awal.push(bawah);
+        if (awal.length === 10) {
+          lantai = [...awal].sort((a, b) => a - b)[5];
+          batas = 0.03 * (lantai - p[0].y);
+        }
+        return;
+      }
+      const melayang = bawah < lantai - batas;
+      if (melayang && lepas === null) lepas = t;
+      else if (!melayang && lepas !== null) {
+        const d = t - lepas;
+        if (d > 0.15 && d < 1.2) hasil.push({ d, cm: 9.81 * d * d / 8 * 100 });
+        lepas = null;
+      }
+    },
+    teks: () => `Lompatan: ${hasil.length}\n` +
+      hasil.map((h, i) => `#${i+1} ${h.cm.toFixed(1)} cm (melayang ${h.d.toFixed(3)} s)`).join("\n")
+  };
+}
+
+// waktu pinggul melewati garis awal dan garis akhir
+function lari(x1, x2, meter) {
+  let lalu = null, t1 = null, t2 = null;
+  const lewat = (garis, a, b) =>
+    (a.x - garis) * (b.x - garis) <= 0 && a.x !== b.x
+      ? a.t + (b.t - a.t) * (garis - a.x) / (b.x - a.x) : null;
+  return {
+    frame(p, t) {
+      const kini = { x: (p[23].x + p[24].x) / 2, t };
+      if (lalu) {
+        if (t1 === null) t1 = lewat(x1, lalu, kini);
+        if (t1 !== null && t2 === null) t2 = lewat(x2, lalu, kini);
+      }
+      lalu = kini;
+    },
+    teks: () => t2 === null
+      ? (t1 === null ? "Menunggu garis awal..." : "Lewat garis awal...")
+      : `Waktu ${(t2 - t1).toFixed(2)} s\nKecepatan ${(meter / (t2 - t1)).toFixed(2)} m/s = ${(meter / (t2 - t1) * 3.6).toFixed(1)} km/jam`
+  };
+}
+// ===== SELESAI LOGIKA =====
+
+const $ = id => document.getElementById(id);
+const v = $("v"), out = $("out");
+const vision = await FilesetResolver.forVisionTasks(
+  "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@latest/wasm");
+const pose = await PoseLandmarker.createFromOptions(vision, {
+  baseOptions: { modelAssetPath: "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/latest/pose_landmarker_full.task" },
+  runningMode: "VIDEO"
+});
+
+let garis = [], stream = null, perekam = null, hitungMundur = null;
+let sesi = 0;          // naik setiap kali analisis dihentikan
+let adaFile = false;
+
+function tombol(sibuk) {
+  $("start").disabled = sibuk || !adaFile;
+  $("kamera").disabled = sibuk;
+  $("mulai").disabled = sibuk || !stream;
+  $("stop").disabled = !sibuk;
+  $("mode").disabled = $("file").disabled = sibuk;
+}
+tombol(false);
+out.textContent = "Siap.";
+
+function matikanKamera() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = null; v.srcObject = null;
+}
+
+$("file").onchange = e => {
+  if (!e.target.files[0]) return;
+  matikanKamera();
+  v.src = URL.createObjectURL(e.target.files[0]);
+  adaFile = true; garis = []; tombol(false);
+};
+
+$("kamera").onclick = async () => {
+  try {
+    matikanKamera();
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: "environment", width: { ideal: 1280 }, frameRate: { ideal: 60 } },
+      audio: false
+    });
+    v.removeAttribute("src"); v.srcObject = stream; await v.play();
+    adaFile = false; garis = []; tombol(false);
+    out.textContent = "Kamera aktif. Atur posisi, lalu tekan Mulai.";
+  } catch (err) {
+    out.textContent = "Kamera tidak bisa dibuka: " + err.message;
+  }
+};
+
+v.onclick = e => {
+  if ($("mode").value !== "lari") return;
+  if (garis.length === 2) garis = [];
+  garis.push(e.offsetX * v.videoWidth / v.clientWidth);
+  out.textContent = `Garis: ${garis.length}/2`;
+};
+
+function buatAnalisis() {
+  const mode = $("mode").value;
+  if (mode === "lari" && garis.length < 2) { out.textContent = "Klik garis awal dan akhir."; return null; }
+  return mode === "pushup" ? pushUp() : mode === "situp" ? sitUp()
+       : mode === "lompat" ? lompat() : lari(garis[0], garis[1], Number($("jarak").value));
+}
+
+// dipakai untuk file maupun kamera; waktu(meta) memberi detik nyata
+function jalankan(a, waktu) {
+  const ini = ++sesi;
+  let awal = null, n = 0;
+  function tiapFrame(now, meta) {
+    if (ini !== sesi) return;
+    const lm = pose.detectForVideo(v, performance.now()).landmarks[0];
+    const t = waktu(meta);
+    awal ??= t; n++;
+    if (lm) {
+      const p = lm.map(q => ({ x: q.x * v.videoWidth, y: q.y * v.videoHeight, visibility: q.visibility }));
+      a.frame(p, t);
+    }
+    const fps = n > 1 && t > awal ? ` | ${((n - 1) / (t - awal)).toFixed(0)} frame/detik dianalisis` : "";
+    out.textContent = a.teks() + "\n" + (lm ? "Tubuh terdeteksi" : "Tubuh tidak terdeteksi") + fps;
+    if (!v.ended) v.requestVideoFrameCallback(tiapFrame);
+  }
+  v.requestVideoFrameCallback(tiapFrame);
+}
+
+function rekam() {
+  const potongan = [];
+  perekam = new MediaRecorder(stream);
+  perekam.ondataavailable = e => potongan.push(e.data);
+  perekam.onstop = () => {
+    const blob = new Blob(potongan, { type: perekam.mimeType });
+    const url = URL.createObjectURL(blob);
+    const link = $("unduh");
+    link.href = url; link.hidden = false;
+    link.download = blob.type.includes("mp4") ? "rekaman.mp4" : "rekaman.webm";
+    // rekaman bisa langsung dianalisis ulang
+    matikanKamera();
+    v.src = url; adaFile = true; tombol(false);
+  };
+  perekam.start();
+}
+
+$("mulai").onclick = () => {
+  const a = buatAnalisis();
+  if (!a) return;
+  tombol(true); $("unduh").hidden = true;
+  let sisa = Number($("tunda").value) || 0;
+  const maju = () => {
+    if (sisa > 0) {
+      out.textContent = `Bersiap... ${sisa--}`;
+      hitungMundur = setTimeout(maju, 1000);
+      return;
+    }
+    hitungMundur = null;
+    rekam();
+    jalankan(a, meta => (meta.captureTime ?? meta.expectedDisplayTime) / 1000);
+  };
+  maju();
+};
+
+$("stop").onclick = () => {
+  sesi++;
+  clearTimeout(hitungMundur); hitungMundur = null;
+  v.onended = null;
+  if (perekam && perekam.state !== "inactive") perekam.stop();   // tombol diatur di onstop
+  else { if (!stream) v.pause(); tombol(false); }
+};
+
+$("start").onclick = () => {
+  const a = buatAnalisis();
+  if (!a) return;
+  const slow = Number($("slow").value) || 1;
+  tombol(true);
+  v.onended = () => { sesi++; tombol(false); };
+  v.currentTime = 0;
+  v.playbackRate = 0.25;
+  jalankan(a, meta => meta.mediaTime / slow);
+  v.play();
+};
+</script>
+</html>
